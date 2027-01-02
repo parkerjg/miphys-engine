@@ -15,7 +15,7 @@ _MIB = 1024 * 1024
 
 
 def _inventory(doc):
-    if (doc.get('schema') != 'miphys-hd-experiment-v1' or doc.get('engineVersion') not in ('0.6', '0.7', '0.8', '0.8.1', '0.8.2', '0.9', '0.10', '0.10.1', __version__)
+    if (doc.get('schema') != 'miphys-hd-experiment-v1' or doc.get('engineVersion') not in ('0.6', '0.7', '0.8', '0.8.1', '0.8.2', '0.9', '0.10', '0.10.1', '0.11', __version__)
             or doc.get('strategy') != 'onfly' or any(doc.get(k) != v for k, v in _DOCS.items())):
         raise ValueError('Expected a compatible HD onfly experiment')
     recipes = doc.get('reconstructions')

@@ -5,7 +5,7 @@ The canonical source for MIPHYS Engine is [parkerjg/MIPHYS-Engine](https://githu
 ## Reproduce a published version
 
 ```bash
-git clone --branch v0.11 --single-branch https://github.com/parkerjg/MIPHYS-Engine.git
+git clone --branch v0.12 --single-branch https://github.com/parkerjg/MIPHYS-Engine.git
 cd MIPHYS-Engine
 git rev-parse HEAD
 python3 build.py --verify

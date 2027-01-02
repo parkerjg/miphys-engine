@@ -8,8 +8,9 @@
 #SBATCH --mem=240G
 #SBATCH --time=08:00:00
 #SBATCH --output=hd-%j.log
-# Use --check with bash or submit the experiment ZIP with sbatch.
-# For HM append --listmode FILE or --geant4-project DIR --geant4-executable FILE.
+# Supply an experiment ZIP or a directory of scanner, source and scene files.
+# For HM append --listmode FILE or --geant4-project DIR with an explicit
+# --build-geant4 or --geant4-executable FILE. Only build projects you trust.
 set -eo pipefail
 umask 077
 if [[ $1 == --check ]]; then
@@ -38,19 +39,47 @@ else
     echo 'Use bash examples/br200-hd.sbatch --check FILE.zip or sbatch -A ACCOUNT examples/br200-hd.sbatch FILE.zip' >&2
     exit 2
 fi
-[[ -f acquisition.py && -f $1 ]] || { echo 'Run from the Engine checkout with a readable experiment ZIP.' >&2; exit 2; }
+fail() { echo "$*" >&2; exit 2; }
+[[ -f acquisition.py && ( -f $1 || -d $1 ) ]] || fail 'From the Engine checkout supply an experiment ZIP or input directory.'
 bundle=$1
 shift
 options=()
+recipes=()
+project=
+build=0
+settings=
+exe=
+raw=
+prepared=
 while (( $# )); do
     case "$1" in
-        --support-background-cm-inv|--listmode|--prepared|--geant4-project|--geant4-executable)
-            [[ $# -ge 2 && -n $2 && $2 != --* ]] || { echo "Missing value for $1" >&2; exit 2; }
-            options+=("$1" "$2")
-            shift 2 ;;
-        *) echo "Unknown acquisition option $1" >&2; exit 2 ;;
+        --build-geant4)
+            build=1
+            shift
+            continue ;;
+        --support-background-cm-inv|--listmode|--prepared|--geant4-project|--geant4-executable|--acquisition-settings|--recon)
+            [[ $# -ge 2 && -n $2 && $2 != --* ]] || fail "Missing value for $1" ;;
+        *) fail "Unknown acquisition option $1" ;;
     esac
+    case "$1" in
+        --acquisition-settings) settings=$2 ;;
+        --recon) recipes+=("$2") ;;
+        *)
+            case "$1" in
+                --geant4-project) project=$2 ;;
+                --geant4-executable) exe=$2 ;;
+                --listmode) raw=$2 ;;
+                --prepared) prepared=$2 ;;
+            esac
+            options+=("$1" "$2") ;;
+    esac
+    shift 2
 done
+if ((build)); then
+    [[ -d $project && ! $exe && ! $raw ]] || fail 'Use --build-geant4 only with one trusted --geant4-project DIR.'
+elif [[ -n $project && -z $exe ]]; then
+    fail 'Supply --geant4-executable FILE or explicitly request --build-geant4 for a trusted project.'
+fi
 module load python
 module load cray-mpich-ucx/8.1.32
 unset PYTHONPATH
@@ -59,6 +88,9 @@ export PYTHONDONTWRITEBYTECODE=1 OMP_DYNAMIC=FALSE OMP_WAIT_POLICY=PASSIVE
 git diff --quiet HEAD -- || { echo 'Tracked files changed. Use a clean checkout.' >&2; exit 1; }
 commit=$(git rev-parse HEAD)
 echo "Engine commit $commit"
+if (( ! check )) && [[ -n ${MIPHYS_SUBMITTED_COMMIT:-} && $MIPHYS_SUBMITTED_COMMIT != "$commit" ]]; then
+    fail 'Engine checkout changed after submission. Use the original checkout.'
+fi
 python3 -V
 if ((check)); then
     work=$(mktemp -d)
@@ -70,20 +102,40 @@ else
     mkdir "$work"
     echo "Saving results under $work"
 fi
-f=$work/inputs
-python3 -m miphys.bundle "$bundle" "$f"
-shopt -s nullglob
-recipes=("$f"/recon-??.json)
+if [[ -d $bundle ]]; then
+    f=$(realpath -- "$bundle")
+else
+    f=$work/inputs
+    python3 -m miphys.bundle "$bundle" "$f"
+fi
+if (( ! ${#recipes[@]} )); then
+    shopt -s nullglob
+    recipes=("$f"/recon-[0-9][0-9].json)
+fi
+if [[ -n $project || ( -n $raw && -z $prepared ) ]]; then
+    source examples/br200-node.sh
+    miphys_find_node
+fi
 args=(--nodes "$nodes" --ranks-per-node "$per" --memory-gib "$memory" --strategy onfly
       --scanner "$f/scanner.json" --scene "$f/scene.json" --source "$f/source.json"
-      --settings "$f/acquisition.json" --output "$work/acq" "${options[@]}")
+      --settings "${settings:-$f/acquisition.json}" --output "$work/acq" "${options[@]}")
 for recipe in "${recipes[@]}"; do args+=(--recon "$recipe"); done
-if ((check)); then
+if ((check || build)); then
     python3 acquisition.py --check "${args[@]}"
-    exit
 fi
+if ((build)); then
+    source examples/br200-geant4.sh
+    if ((check)); then
+        miphys_check_geant4 "$project"
+    else
+        miphys_build_geant4 "$project" "$work/geant4-build"
+        args+=(--geant4-executable "$MIPHYS_G4_EXECUTABLE")
+    fi
+fi
+if ((check)); then exit 0; fi
+printf '%s\n' "$f/scanner.json" > "$work/scanner-path.txt"
 MPI_CC=cc CXX=g++ python3 build.py
 srun --mpi=cray_shasta -N"$nodes" -n"$((nodes*per))" -c1 --ntasks-per-node="$per" \
     --distribution=block:block --cpu-bind=cores --kill-on-bad-exit=1 \
     python3 -u acquisition.py --mpi "${args[@]}"
-python3 examples/br200_results.py inline "$commit" "$work"
+python3 examples/br200_results.py combined "$commit" "$work/acq" "${recipes[@]}"

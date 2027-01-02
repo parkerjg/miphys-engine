@@ -22,6 +22,18 @@ _GIB = 2**30
 _INT_MAX = 2**31 - 1
 
 
+def node_order(size, nodes, count, offset=0):
+    """Place independent work across hosts before filling the next local rank.
+
+    The launcher verifies consecutive ranks on each host. Slot zero is the
+    coordinator. Readers can reserve it by passing offset=1.
+    """
+    if nodes < 1 or size % nodes or not 0 <= offset <= offset + count <= size:
+        raise ValueError('Invalid rank placement')
+    per = size // nodes
+    return tuple((i % nodes) * per + i // nodes for i in range(offset, offset + count))
+
+
 def _digest(obj):
     data = json.dumps(obj, sort_keys=True, separators=(',', ':'), allow_nan=False)
     return hashlib.sha256(data.encode()).hexdigest()

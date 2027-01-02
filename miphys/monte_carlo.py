@@ -48,12 +48,25 @@ def plan(args, q):
     else:
         from . import geant4
         hm_events.check_sorter()
-        root, exe = args.geant4_project.resolve(strict=True), args.geant4_executable.resolve(strict=True)
+        root = args.geant4_project.resolve(strict=True)
+        exe = args.geant4_executable
+        if exe is None and not args.check:
+            raise ValueError('Geant4 transport requires a compiled executable')
+        if exe is not None:
+            exe = exe.resolve(strict=True)
         meta = geant4.inspect(root, exe, args.nodes * args.ranks_per_node)
-        proof.update({k: meta[k] for k in ('packageSha256','executableSha256','shards','transportRanks')})
+        meta.update(nodes=args.nodes, ranksPerNode=args.ranks_per_node,
+                    transportNodes=min(meta['transportRanks'], args.nodes),
+                    maxTransportPerNode=math.ceil(meta['transportRanks']/args.nodes))
+        proof.update({k: meta[k] for k in ('packageSha256','executableSha256','shards','transportRanks',
+                                              'transportNodes','maxTransportPerNode')})
+        if exe is None:
+            print('Geant4 source preflight only. The executable will be checked when supplied.', flush=True)
         print('Memory estimate covers Engine processing. Allow additional space for Geant4 and node-local raw hits.', flush=True)
         cfg = dict(package=str(root), executable=str(exe), path=str(args.output.resolve()/'listmode.zip'))
-        print('Geant4 |', meta['shards'], 'exported shards |', meta['transportRanks'], 'transport ranks', flush=True)
+        print(f"Geant4 | {meta['shards']} exported shards | {meta['transportRanks']} transport ranks "
+              f"| active nodes {meta['transportNodes']} | up to {meta['maxTransportPerNode']} per node | "
+              f"{meta['ranks']} Engine ranks", flush=True)
     exp, export = meta['experiment'], meta['export']
     hm_physics.validate_definition(q, exp, export)
     print('HM geometry and activity checks passed. Confirm source placement and materials across the two exports.',
@@ -68,7 +81,7 @@ def plan(args, q):
           'histories | selected', ', '.join(proof['classes']), flush=True)
     # Keep full provenance on the coordinator. Only the job specification
     # travels with the scanner setup and per-rank reconstruction plans.
-    return dict(cfg, projectLoad=load, _coordinator=meta)
+    return dict(cfg, projectLoad=load, nodes=args.nodes, _coordinator=meta)
 
 
 def start(w, cfg, meta, acq):
@@ -96,7 +109,8 @@ def collect(w, cfg, st):
                 raise ValueError('Missing stored crystal index')
             detector = None
     hist = hm_events.histogram(w, Path(cfg['path']), meta, q['experiment']['scanner']['geometry'],
-                               detector, q['acquisitionPhysics'], q.get('tofModel'), selection='matched')
+                               detector, q['acquisitionPhysics'], q.get('tofModel'), selection='matched',
+                               nodes=cfg['nodes'])
     if not w.rank:
         report = hist.report()
         cal = hm_physics.calibration(q, meta, report['prepared'])

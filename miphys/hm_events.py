@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import math
+import os
 import re
 import shutil
 import struct
@@ -46,6 +47,21 @@ def _digest(path):
         for b in iter(lambda: src.read(8 << 20), b''):
             h.update(b)
     return h.hexdigest()
+
+
+def _preview_digest(path):
+    """Check the exporter's digest declaration during planning only."""
+    side = path.with_name(path.name + '.sha256')
+    if side.is_file() and not side.is_symlink() and side.stat().st_size <= 4096:
+        row = side.read_bytes().rstrip(b'\r\n')
+        value, sep, name = row.partition(b'  ')
+        if (sep and re.fullmatch(b'[0-9a-f]{64}', value)
+                and os.path.basename(name) == os.fsencode(path.name)):
+            print('Prepared preview uses the declared ZIP checksum. The job verifies the bytes before import.',
+                  flush=True)
+            return value.decode('ascii')
+    print('No usable ZIP checksum sidecar. Reading the archive to check its identity.', flush=True)
+    return _digest(path)
 
 
 def _verified(data, expected):
@@ -133,7 +149,7 @@ def _stamp(path):
 
 
 def check_sorter():
-    node = shutil.which('node')
+    node = shutil.which(os.environ.get('MIPHYS_NODE', 'node'))
     if node:
         version = subprocess.run([node, '--version'], capture_output=True, text=True, check=False)
         if not version.returncode and re.match(r'^v(1[89]|[2-9][0-9]|[1-9][0-9]{2,})\.', version.stdout):
@@ -212,9 +228,13 @@ def _inspect(path, prepared, published, preview):
                  and math.isfinite(rate['coincidenceDeadTimeNs']) and rate['coincidenceDeadTimeNs'] >= 0
                  and rate['coincidenceDeadTimeMode'] in ('paralyzable','nonparalyzable'),
                  'expected one globally chronological acquisition with applied electronics')
-    # Planning a raw archive reads its manifest and scientific metadata only.
-    # The prepared route always binds the existing parts to their source digest.
-    sha = None if preview and not prepared else _digest(path) if published is None else published['sha256']
+    if preview:
+        sha = _preview_digest(path) if prepared else None
+    elif published is None:
+        print(f'Verifying listmode ZIP ({stamp[2] / 2**30:.2f} GiB)', flush=True)
+        sha = _digest(path)
+    else:
+        sha = published['sha256']
     info.update(sourceBytes=stamp[2], sha256=sha, sourceStamp=stamp, prepared=None, preparedPath=None,
                 manifestSha256=manifest_hash, rate=rate, totalChunks=len(chunks), version=m['version'])
     _require(stamp == _stamp(path), 'source changed during inspection')
@@ -325,7 +345,7 @@ def _raw(work, lookup, stats):
         proc.stdin.write(struct.pack('<I', len(b)))
         proc.stdin.write(b)
 
-    command = ['node','--v8-pool-size=1',str(_STREAM)]
+    command = [os.environ.get('MIPHYS_NODE', 'node'),'--v8-pool-size=1',str(_STREAM)]
     with zipfile.ZipFile(work['path']) as z, subprocess.Popen(command, stdin=subprocess.PIPE,
                                                             stdout=subprocess.PIPE) as proc:
         try:
@@ -509,7 +529,7 @@ def _finish(blocks, work, metadata, reports):
     return blocks
 
 
-def histogram(w, path, metadata, geometry, detector_path, physics, timing, selection='matched'):
+def histogram(w, path, metadata, geometry, detector_path, physics, timing, selection='matched', *, nodes=1):
     """Merge bounded, coalesced int64 counts. Only rank 0 needs the inputs.
 
     Read each independent preparation partition once, with one neighbor of
@@ -539,7 +559,12 @@ def histogram(w, path, metadata, geometry, detector_path, physics, timing, selec
             raise RuntimeError('HM coincidence reader barrier failed')
         return value
 
-    if w.rank>readers or (w.rank and readers==1):
+    from .layout import node_order
+    owners = node_order(w.size, nodes, readers, offset=int(readers > 1))
+    if not w.rank:
+        print(f"HM sorting | groups {count} | readers {readers} | "
+              f"{'prepared coincidences' if prepared else 'measured singles'}", flush=True)
+    if w.rank and w.rank not in owners:
         return complete()
     if not w.rank:
         for i in range(readers):
@@ -549,7 +574,7 @@ def histogram(w, path, metadata, geometry, detector_path, physics, timing, selec
                 work['ranges'] = [(0,n)] if metadata['rate'] else [
                     (j*_GROUP,min(n,(j+1)*_GROUP)) for j in range(i,count,readers)]
             if readers>1:
-                w.tell(json.dumps(work,allow_nan=False).encode(),i+1)
+                w.tell(json.dumps(work,allow_nan=False).encode(),owners[i])
     else:
         work = json.loads(w.hear(0).tobytes())
     reports = []
@@ -566,7 +591,7 @@ def histogram(w, path, metadata, geometry, detector_path, physics, timing, selec
             return complete()
         reports.append(stats)
     else:
-        active = set(range(1,readers+1))
+        active = set(owners)
         while active:
             peer = w.lib.ready_worker()
             _require(peer in active, 'unexpected MPI reader')
@@ -574,6 +599,8 @@ def histogram(w, path, metadata, geometry, detector_path, physics, timing, selec
             if len(data)==1:
                 active.remove(peer)
                 reports.append(json.loads(w.hear(peer).tobytes()))
+                if not active or len(reports) % max(1, readers // 10) == 0:
+                    print(f'HM sorting | {len(reports)}/{readers} readers complete', flush=True)
             else:
                 blocks.add(data.view(np.int64).reshape(2,-1))
     return complete(_finish(blocks,work,metadata,reports))

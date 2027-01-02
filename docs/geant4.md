@@ -23,7 +23,7 @@ common=(--scanner "$f/scanner.json" --source "$f/source.json" --scene "$f/scene.
         --strategy onfly --ranks-per-node 2 --memory-gib 8)
 ```
 
-Adjust resources to fit your scanner. Two ranks and 8 GiB are small example values. Omit both recipes for acquisition alone. Use a new output directory for each invocation. Add `--check` for a preview without output or transport. Payload checks run while reading events. When using prepared coincidences the preview also hashes the source ZIP to check its identity.
+Adjust resources to fit your scanner. Two ranks and 8 GiB are small example values. Omit both recipes for acquisition alone. Use a new output directory for each invocation. Add `--check` for a preview without output or transport. Payload checks run while reading events. For prepared coincidences, preview compares the declared checksum in a matching .sha256 sidecar or hashes the ZIP if no such declaration is available. Each new import hashes the actual ZIP and checks the prepared parts as they are read.
 
 ## Use existing events
 
@@ -74,16 +74,60 @@ The Python API accepts the same options with underscores. For example, use `acqu
 
 ## Big Red 200
 
-The existing acquisition script unpacks the Engine ZIP, includes all exported recipes and uses one Slurm allocation. It keeps its historical filename. From a clean Engine checkout with Node.js available, preview and then submit an existing archive as follows. Replace ACCOUNT and select a layout appropriate for your experiment.
+Use a clean checkout, load Python and set the Slurm account. The examples below assume an Engine ZIP with two recipes, the files extracted into `inputs` as shown above, and a trusted full-raw MIPHYS Geant4 project. The same commands accept the ZIP in place of the `inputs` directory for acquisition. Keep these inputs and the checkout unchanged until the run ends. Use a separate checkout for concurrent builds.
+
+### Fresh transport with inline reconstruction
+
+The BR200 launcher uses the existing acquisition and ReQon programs. The option `--build-geant4` authorizes CMake to execute the supplied project's build instructions inside the job. Use it only with trusted code. Preflight checks the source inventory, toolkit version, datasets, sorter, allocation and recipes without building the project or submitting a job. The compute step builds the experiment once, then runs the exported transport shards, detector readout and all requested reconstructions in the same allocation.
 
 ```bash
-args=(../miphys-experiment.zip --listmode ../listmode.zip)
-bash examples/br200-hd.sbatch --check "${args[@]}"
-sbatch -A ACCOUNT -J hm_inline --output=hm-%j.log examples/br200-hd.sbatch "${args[@]}"
+module load python
+account=ACCOUNT
+args=(inputs --geant4-project ../geant4-project --build-geant4)
+python3 examples/br200.py acquire scan --account "$account" -- "${args[@]}"
 ```
 
-For new transport replace `--listmode ../listmode.zip` in the array with `"${transport[@]}"` from the build step. Make the Geant4 environment and executable available to all allocated nodes. The Engine does not submit a job array. Reuse the original [ReQon script](../examples/br200-reqon.sbatch) with the completed job number or absolute acquisition path and your recipe files.
+Review the reported history partition, node layout, memory and recipes. The defaults are 16 nodes, 48 ranks per node, 240 GiB per node and 8 hours. Set `--nodes`, `--ranks-per-node`, `--memory-gib` and `--hours` before the separator to override them. All numbered recipes in the Engine export run in order. To supply your own recipes, append `--recon FILE` once per recipe to the inputs after the separator. To use a different duration or settings, supply a matching `--acquisition-settings FILE`. The timed clock must agree with the exported project.
 
+```bash
+python3 examples/br200.py acquire scan --account "$account" --submit -- "${args[@]}"
+python3 examples/br200.py status scan
+```
+
+To use a previously compiled application, prepare its external libraries and datasets on all nodes and replace `--build-geant4` with `--geant4-executable /path/to/miphys_g4`. The source-only preflight of `acquisition.py` accepts a project without an executable only with `--check`.
+
+### Reconstruct the sealed measurement
+
+After a successful acquisition, the following example uses the saved detector readout again. The scanner is resolved from the original run. Keep that scanner and its calibration in place or supply the matching `--scanner FILE`.
+
+```bash
+id=$(python3 -c 'import json; print(json.load(open("runs/submissions/scan.json"))["id"])')
+python3 examples/br200.py reqon repeat --account "$account" --submit -- \
+    "$id" inputs/recon-01.json inputs/recon-02.json
+python3 examples/br200.py status repeat
+```
+
+A numeric input requires the completed job to remain visible in Slurm accounting. Its absolute `runs/JOBID/acq` path also works. ReQon checks the original readout hash. It creates the requested reconstructions under `runs/reqon-JOBID`.
+
+### Reconstruct an existing MIPHYS listmode ZIP
+
+Skip transport if a suitable measured archive already exists. For a verified prepared coincidence directory, append `--prepared DIR`. Without it, ReQon sorts measured singles in the allocation. Override the acquisition definition with `--acquisition-settings FILE` if needed. The imported measurement and inline reconstructions go under `runs/JOBID/acq`. That directory can then be used for sealed replay.
+
+```bash
+python3 examples/br200.py reqon import-events --account "$account" --submit -- \
+    ../listmode.zip --inputs inputs inputs/recon-01.json inputs/recon-02.json
+python3 examples/br200.py status import-events
+```
+
+### Submission records and dependencies
+
+The optional Python launcher previews by default. Adding `--submit` runs the same checks and requests a single job. It reserves `runs/submissions/NAME.json` before calling Slurm, then saves the returned ID. If that final write is interrupted, `status NAME` looks up the unique job name, account owner and checkout in Slurm accounting. The launcher never resubmits automatically. A name remains reserved after an ambiguous or failed submission. Verify the result in Slurm before choosing a new name. Use `status JOBID` for an older job. The status command reads recent log lines and small result records, without rehashing the event data or loading images.
+
+The [acquisition](../examples/br200-hd.sbatch) and [ReQon](../examples/br200-reqon.sbatch) batch files still accept direct `sbatch` calls and `bash SCRIPT --check` with the same inputs. Only the named launcher saves a submission receipt.
+
+- The build helper looks for Geant4 under `/N/project/MIPHYS/QEPET/env` or the installation owning `geant4-config` on PATH. Set `MIPHYS_QEPET_ENV` for a different installation. It isolates the toolkit's library path from Engine Python and MPI. The trusted toolkit setup scripts supply dataset locations.
+- Raw singles need Node.js 18 or later. Set `MIPHYS_NODE` to an executable path or load Node on PATH. The BR200 batch scripts also recognize a checksum-pinned Node executable in the submitting user's WEBWORLD scratch cache. Prepared coincidences and sealed replay do not use Node.
+- MPI assigns each successive transport shard to the next node, then fills the next local rank. For example, 48 shards on 16 nodes use three transport ranks per node. The launcher distributes geometry and voxel payloads once per active node. The node's transport ranks must see the same local temporary directory. Each rank has private transient output. Only the coordinator merges the archive.
 - The export fixes the history partition, RNG and clock. Transport concurrency is the smaller of the number of exported shards and MPI ranks. A one-shard export uses one transport rank. Review the printed concurrency before submitting. Reconstruction uses the full allocation.
 - Set `MIPHYS_G4_TMPDIR` to an existing writable node-local directory. Otherwise the launcher uses `SLURM_TMPDIR` or Python's temporary directory. Confirm local space for raw hits and a compact part per active rank. Global rate effects also require space for an ordered event spool on the coordinator. The Engine RAM estimate excludes the external toolkit and raw scratch.
 - Ranks reduce hits locally. The coordinator assembles a single v2 archive in history order. It computes the digest during writing. A new import reads an existing ZIP for its digest and verifies chunks as they are consumed. Prepared streams and ordinary chunks can use multiple readers. Global electronics preserve one continuous chronological state. The coordinator merge and chronological sorting can limit throughput.

@@ -51,7 +51,7 @@ def exercise(root, mode, ranks, expected):
     run("reqon.py", recon, "--check", reject="fresh stage")
     run("examples/check_fixture.py", case)
     status = read(stage / "batch-status.json")
-    if status["stage"] != "complete" or status.get("engineVersion") != "0.11":
+    if status["stage"] != "complete" or status.get("engineVersion") != "0.12":
         raise ValueError("Engine receipt missing")
     if mode == "ultrafast":
         first, second = status["reuse"]

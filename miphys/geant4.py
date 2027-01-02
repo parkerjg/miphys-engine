@@ -16,6 +16,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -25,10 +26,11 @@ import zipfile
 from . import _local_modules
 from .g4_readout import digitize, readout_definition
 from .g4_merge import merge
+from .layout import node_order
 
 _local_modules()
 from plan import digest, atomic
-from ram_scanner import fan, share
+from ram_scanner import share
 
 _CHUNK = 8 << 20
 _MANIFEST = 'manifest/export-manifest.json'
@@ -111,7 +113,7 @@ def _plan(exp, man, ranks):
     return dict(events=events, shards=jobs, ranks=ranks, transportRanks=min(jobs, ranks))
 
 
-def inspect(package: Path, executable: Path, ranks: int):
+def inspect(package: Path, executable, ranks: int):
     """Validate exported inputs without running a binary or creating outputs."""
     try:
         return _inspect(package, executable, ranks)
@@ -121,14 +123,16 @@ def inspect(package: Path, executable: Path, ranks: int):
 
 def _inspect(package, executable, ranks):
     root = Path(package).resolve()
-    exe = Path(executable).resolve()
-    if not exe.is_file() or not os.access(exe, os.X_OK):
+    exe = Path(executable).resolve() if executable is not None else None
+    if exe is not None and (not exe.is_file() or not os.access(exe, os.X_OK)):
         raise ValueError('Supply the trusted, executable miphys_g4 built from this experiment')
     raw = _regular(root, _MANIFEST).read_bytes()
     man = json.loads(raw)
     if (man.get('kind'), man.get('version')) != ('miphys-geant4-package', '1.1.0'):
         raise ValueError('Expected a MIPHYS Geant4 project v1.1.0')
     fingerprints = _inventory(root, man, raw)
+    if exe is None and not {'CMakeLists.txt', 'src/MiphysSceneSource.cc'} <= fingerprints.keys():
+        raise ValueError('The Geant4 export is missing inventoried CMake sources')
     def read(name):
         return _read(root, fingerprints, name)
     exp = json.loads(read(_EXPERIMENT))
@@ -162,7 +166,7 @@ def _inspect(package, executable, ranks):
     keys = ('experimentFingerprint', 'experimentId', 'scannerFingerprint', 'targets', 'geometry',
             'geant4Effects', 'sourceClockV346b', 'acquisition', 'historyRng')
     return dict(_plan(exp, man, ranks), experiment=exp, export=man, files=fingerprints,
-                packageSha256=stamp, executableSha256=digest(exe), **{k: man[k] for k in keys})
+                packageSha256=stamp, executableSha256=digest(exe) if exe else None, **{k: man[k] for k in keys})
 
 
 def _ticket(meta, index):
@@ -190,31 +194,51 @@ def _receipt(meta, index, run):
         raise ValueError(f'Invalid Geant4 receipt for shard {index}')
 
 
-def _stage(w, root, meta, scratch):
-    """Fan out frozen geometry and voxel payloads once, in bounded MPI messages."""
-    for name, sha in meta['files'].items():
-        if not (name == _GEOMETRY or name.startswith('data/') or
-                (name.startswith('config/') and not name.endswith('.json'))):
-            continue
-        active = w.rank < meta['transportRanks']
-        path = scratch / name
-        if active:
+def _stage(w, root, exe, meta, scratch, owners):
+    """One input directory per active node, one private output per owner.
+
+    Only leaders exchange large blocks. The final collective in run() keeps
+    each leader's temporary directory alive until all shards are consumed.
+    """
+    per = meta['ranksPerNode']
+    node, local = divmod(w.rank, per)
+    leader = node * per
+    if local:
+        base = Path(os.fsdecode(w.hear(leader).tobytes()))
+        if not (base / _GEOMETRY).is_file():
+            raise ValueError('Set MIPHYS_G4_TMPDIR to scratch visible to all local ranks')
+    else:
+        if digest(exe) != meta['executableSha256']:
+            raise ValueError('The Geant4 executable changed after inspection')
+        base = scratch / 'inputs'
+        for name, sha in meta['files'].items():
+            if not (name == _GEOMETRY or name.startswith('data/') or
+                    (name.startswith('config/') and not name.endswith('.json'))):
+                continue
+            path = base / name
             path.parent.mkdir(parents=True, exist_ok=True)
-        h = hashlib.sha256()
-        with ExitStack() as stack:
-            if not w.rank:
-                src = stack.enter_context(_regular(root, name).open('rb'))
-            if active:
+            h = hashlib.sha256()
+            with ExitStack() as stack:
+                if not node:
+                    src = stack.enter_context(_regular(root, name).open('rb'))
                 dest = stack.enter_context(path.open('xb'))
-            while True:
-                block = fan(w, src.read(_CHUNK) if not w.rank else None)
-                if not block:
-                    break
-                if active:
+                while True:
+                    block = w.hear(((node-1)//2)*per).tobytes() if node else src.read(_CHUNK)
+                    for child in (2*node+1, 2*node+2):
+                        if child < meta['transportNodes']:
+                            w.tell(block, child*per)
+                    if not block:
+                        break
                     h.update(block)
                     dest.write(block)
-            if active and h.hexdigest() != sha:
+            if h.hexdigest() != sha:
                 raise ValueError(f'Changed Geant4 input {name}')
+            path.chmod(0o400)
+        for peer in owners[node+meta['nodes']::meta['nodes']]:
+            w.tell(os.fsencode(base), peer)
+    for name in ('geometry', 'data', 'config'):
+        if (base / name).is_dir():
+            (scratch / name).symlink_to(base / name, target_is_directory=True)
 
 
 def _simulate(scratch, executable, meta, i, part):
@@ -224,8 +248,25 @@ def _simulate(scratch, executable, meta, i, part):
         argv = [str(executable), str(ticket['events_requested']), str(dest),
                 str(ticket['rng_seed']), str(ticket['event_id_offset'])]
         with tempfile.TemporaryFile(dir=scratch) as log:
-            child = subprocess.run(argv, cwd=scratch, stdin=subprocess.DEVNULL, stdout=log,
-                                   stderr=subprocess.STDOUT, check=False)
+            env = os.environ.copy()
+            libs = env.pop('MIPHYS_G4_LD_LIBRARY_PATH', '')
+            if libs:
+                env['LD_LIBRARY_PATH'] = os.pathsep.join(filter(None, (libs, env.get('LD_LIBRARY_PATH'))))
+            with subprocess.Popen(argv, cwd=scratch, env=env, stdin=subprocess.DEVNULL, stdout=log,
+                                  stderr=subprocess.STDOUT) as child:
+                started = time.monotonic()
+                # Only one rank reports. This is a shard clock, never a job ETA.
+                while True:
+                    try:
+                        child.wait(timeout=None if i % meta['ranks'] else 60)
+                        break
+                    except subprocess.TimeoutExpired:
+                        try:
+                            done = json.loads((dest/'progress.json').read_bytes())['events_completed']
+                            progress = f"{done}/{ticket['events_requested']} histories"
+                        except (OSError, ValueError, KeyError, TypeError):
+                            progress = 'waiting for a progress record'
+                        print(f'Geant4 shard {i+1} | {time.monotonic()-started:.0f} s | {progress}', flush=True)
             if child.returncode or not (dest / 'run_summary.json').is_file():
                 log.seek(max(0, log.tell() - 4096))
                 raise RuntimeError(f'Geant4 shard {i} failed (exit {child.returncode})\n'
@@ -239,14 +280,24 @@ def _simulate(scratch, executable, meta, i, part):
                     or final['event_id_offset'] != ticket['event_id_offset']
                     or final['events_completed'] != ticket['events_requested']):
                 raise ValueError(f'Geant4 shard {i} did not finish its assigned histories')
-        digitize(dest, part, meta['experiment'], meta['export'], run)
+        monitor = None
+        if i % meta['ranks'] == 0:
+            last = time.monotonic()
+            print(f"HM digitizing shard {i+1} | {run['detector_hit_rows']} hit rows", flush=True)
+            def monitor(done, total):
+                nonlocal last
+                if time.monotonic() - last >= 60:
+                    print(f'HM digitizing shard {i+1} | {done}/{total} hit rows', flush=True)
+                    last = time.monotonic()
+        digitize(dest, part, meta['experiment'], meta['export'], run, progress=monitor)
 
 
-def _parts(w, executable, meta, scratch):
+def _parts(w, executable, meta, scratch, owners):
     """Transfer one compressed shard at a time. No raw hits cross the network."""
     part = scratch / 'part.zip'
-    for i in range(w.rank, meta['shards'], 1 if not w.rank else w.size):
-        owner = i % w.size
+    slot = owners.index(w.rank)
+    for i in range(slot, meta['shards'], 1 if not w.rank else len(owners)):
+        owner = owners[i % len(owners)]
         if owner == w.rank:
             _simulate(scratch, executable, meta, i, part)
         if w.rank:
@@ -266,7 +317,7 @@ def _parts(w, executable, meta, scratch):
                 shard = json.loads(z.read('shard.json'))
                 _receipt(meta, i, shard['run'])
                 yield i, shard, z
-            if i == 0 or (i + 1) % max(1, meta['shards'] // 20) == 0:
+            if i in (0, meta['shards'] - 1) or (i + 1) % max(1, meta['shards'] // 20) == 0:
                 print(f"HM transport and readout {i+1}/{meta['shards']} shards", flush=True)
         part.unlink()
 
@@ -295,13 +346,19 @@ def run(w, package: Path, executable: Path, output: Path, metadata: dict):
     exe = Path(shared['exe'])
     if meta['ranks'] != w.size:
         raise ValueError('MPI size differs from inspected HM plan')
-    if w.rank < meta['transportRanks'] and digest(exe) != meta['executableSha256']:
-        raise ValueError('The Geant4 executable changed after inspection')
+    owners = node_order(w.size, meta['nodes'], meta['transportRanks'])
+    if w.rank not in owners:
+        share(w, True)
+        return None
     temp = os.getenv('MIPHYS_G4_TMPDIR') or os.getenv('SLURM_TMPDIR') or None
     with tempfile.TemporaryDirectory(prefix='miphys-g4-', dir=temp) as folder:
         scratch = Path(folder).resolve()
-        _stage(w, root if not w.rank else None, meta, scratch)
-        with closing(_parts(w, exe, meta, scratch)) as parts:
+        if not w.rank:
+            free = shutil.disk_usage(scratch).free / 2**30
+            print(f'HM staging | active nodes {meta["transportNodes"]} | coordinator scratch {scratch.parent} '
+                  f'has {free:.2f} GiB free', flush=True)
+        _stage(w, root if not w.rank else None, exe, meta, scratch, owners)
+        with closing(_parts(w, exe, meta, scratch, owners)) as parts:
             if w.rank:
                 for _ in parts:
                     raise RuntimeError('Only the coordinator collects Geant4 parts')
@@ -323,5 +380,5 @@ def run(w, package: Path, executable: Path, output: Path, metadata: dict):
                 # Pass this only in memory to the immediate consumer.
                 from .hm_events import _stamp
                 metadata['published'] = dict(sha256=summary['listmodeSha256'], stat=_stamp(path))
-    share(w, True)
+        share(w, True)
     return path if not w.rank else None

@@ -77,7 +77,7 @@ def plan(folders, scanning, input_path, runtime_sha):
 
 
 def main(scanning):
-    p = argparse.ArgumentParser(description="MIPHYS v0.11 HD and HM " +
+    p = argparse.ArgumentParser(description="MIPHYS v0.12 HD and HM " +
                                 ("acquisition, with optional inline OSEM" if scanning else "OSEM reconstruction"))
     p.allow_abbrev = False
     p.add_argument("stage", nargs="?", type=Path, help="Legacy prepared AB6 stage directory")
@@ -132,8 +132,8 @@ def main(scanning):
             if args.method is None:
                 args.method = "geant4" if transport else "discrete"
             if (args.method == "geant4") != transport or (launch_g4 and
-                    (args.listmode or not args.geant4_project or not args.geant4_executable)):
-                p.error("For Geant4 use either --listmode or both --geant4-project and --geant4-executable")
+                    (args.listmode or not args.geant4_project or (not args.geant4_executable and not args.check))):
+                p.error("Use --listmode or --geant4-project. Launching transport requires --geant4-executable.")
             if args.prepared and not args.listmode:
                 p.error("--prepared requires a listmode ZIP")
         if args.then:

@@ -46,7 +46,7 @@ def run(root):
     assert not target.exists()
     acquire(**options, output=target)
     status = read(target / 'ab6/batch-status.json')
-    assert status['stage'] == 'complete' and status['done'] == 3 and status['engineVersion'] == '0.11'
+    assert status['stage'] == 'complete' and status['done'] == 3 and status['engineVersion'] == '0.12'
     assert read(target / 'ab6/mpi-setup.json')['pairFiles'] == 0
     assert not any(target.rglob('pairs.bin')) and not any(target.rglob('voxel.bin'))
     assert not (target / 'truth.npy').exists() and 'sourceGzip' not in read(target / 'request.json')

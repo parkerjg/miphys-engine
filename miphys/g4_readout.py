@@ -769,7 +769,7 @@ def write_entry(zout: zipfile.ZipFile, inventory: List[dict], name: str, data: b
 
 
 
-def digitize(directory: Path, output: Path, doc: dict, export_manifest: dict, run_summary: dict):
+def digitize(directory: Path, output: Path, doc: dict, export_manifest: dict, run_summary: dict, *, progress=None):
     """Write a private, transient ZIP for one deterministic history range."""
     max_rows_per_chunk = 16384
     max_events_per_chunk = 250000
@@ -941,6 +941,8 @@ def digitize(directory: Path, output: Path, doc: dict, export_manifest: dict, ru
                 event_hits.append(h)
                 stats['rawHitRows'] += 1
                 row_index += 1
+                if progress and row_index % 65536 == 0:
+                    progress(row_index, expected_hits)
         process_current(zout)
         flush_chunk(zout)
         if reference:

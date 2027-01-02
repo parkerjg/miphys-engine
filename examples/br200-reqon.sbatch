@@ -25,7 +25,7 @@ resolve_source() {
             [[ $path == /* && -z $extra ]] || fail "Invalid working directory for job $id."
             case $name in
                 miphys_cached_acquisition) selected=$path ;;
-                hd_inline|hm_inline) selected=$path/runs/$id/acq ;;
+                hd_inline|hm_inline|hd_inline_*|hm_inline_*|hm_reqon_*) selected=$path/runs/$id/acq ;;
                 *) fail "Unrecognized acquisition job $id. Supply the original absolute acquisition directory." ;;
             esac
             found=$((found+1))
@@ -35,7 +35,7 @@ resolve_source() {
         local selected=$1
     fi
     [[ $selected == /* && -f "$selected/complete" && -r "$selected/ab6-measurement.json" ]] ||
-        fail 'Supply a completed Engine or WEBWORLD HD acquisition directory containing ab6-measurement.json.'
+        fail 'Supply a completed Engine or WEBWORLD acquisition directory containing ab6-measurement.json.'
     printf '%s\n' "$selected"
 }
 if [[ $# == 2 && $1 == --resolve ]]; then
@@ -69,10 +69,23 @@ else
 fi
 input=
 scanner=
+inputs=
+settings=
+prepared=
+mu=
 recipes=()
 strategy=onfly
 while (( $# )); do
     case $1 in
+        --inputs|--acquisition-settings|--prepared|--support-background-cm-inv)
+            [[ $# -ge 2 && -n $2 && $2 != --* ]] || fail "Missing value for $1"
+            case $1 in
+                --inputs) inputs=$2 ;;
+                --acquisition-settings) settings=$2 ;;
+                --prepared) prepared=$2 ;;
+                --support-background-cm-inv) mu=$2 ;;
+            esac
+            shift ;;
         --scanner)
             [[ -z $scanner && -f $2 && -r $2 ]] || fail 'Supply one readable --scanner FILE.'
             scanner=$2
@@ -92,15 +105,31 @@ while (( $# )); do
     shift
 done
 [[ -n $input && ${#recipes[@]} -gt 0 && -f reqon.py ]] ||
-    fail 'From the Engine checkout, supply a job ID or absolute acquisition folder and one or more recipe files.'
-acq=$(resolve_source "$input")
-echo "Source acquisition $acq"
-# The standalone readout is named "readout". WEBWORLD has its own
-# detector-readout-* directory and the Engine loads its sealed scanner.
-if [[ -z $scanner && -d "$acq/readout" ]]; then
-    scanner="$acq/../inputs/scanner.json"
-    [[ -r $scanner ]] || fail 'Supply --scanner FILE for this standalone acquisition.'
+    fail 'From the Engine checkout, supply a job ID, absolute acquisition folder or listmode ZIP and one or more recipe files.'
+importing=0
+options=()
+if [[ -f $input && ! $input =~ ^[0-9]+$ ]]; then
+    importing=1
+    [[ -d $inputs && -z $scanner ]] || fail 'For a listmode ZIP supply --inputs DIR containing scanner, source and scene.'
+    scanner=$inputs/scanner.json
+    acq=$(realpath -- "$input")
+    options=(--scene "$inputs/scene.json" --source "$inputs/source.json"
+             --acquisition-settings "${settings:-$inputs/acquisition.json}")
+    if [[ -n $prepared ]]; then options+=(--prepared "$prepared"); fi
+    if [[ -n $mu ]]; then options+=(--support-background-cm-inv "$mu"); fi
+else
+    [[ ! $inputs && ! $settings && ! $prepared && ! $mu ]] || fail 'Only a listmode ZIP takes acquisition inputs.'
+    acq=$(resolve_source "$input")
+    if [[ -z $scanner && -d "$acq/readout" ]]; then
+        if [[ -r "$acq/../scanner-path.txt" ]]; then
+            IFS= read -r scanner < "$acq/../scanner-path.txt"
+        else
+            scanner="$acq/../inputs/scanner.json"
+        fi
+        [[ -r $scanner ]] || fail 'Supply --scanner FILE for this standalone acquisition.'
+    fi
 fi
+echo "Source acquisition $acq"
 module load python
 module load cray-mpich-ucx/8.1.32
 unset PYTHONPATH
@@ -109,8 +138,24 @@ export PYTHONDONTWRITEBYTECODE=1 OMP_DYNAMIC=FALSE OMP_WAIT_POLICY=PASSIVE
 git diff --quiet HEAD -- || fail 'Tracked files changed. Use a clean Engine checkout.'
 commit=$(git rev-parse HEAD)
 echo "Engine commit $commit"
+if (( ! check )) && [[ -n ${MIPHYS_SUBMITTED_COMMIT:-} && $MIPHYS_SUBMITTED_COMMIT != "$commit" ]]; then
+    fail 'Engine checkout changed after submission. Use the original checkout.'
+fi
 out="$PWD/runs/reqon-${SLURM_JOB_ID:-check}"
-args=(--input "$acq" --output "$out" --strategy "$strategy"
+if ((importing)); then
+    if [[ -z $prepared ]]; then
+        source examples/br200-node.sh
+        miphys_find_node
+    fi
+    work="$PWD/runs/${SLURM_JOB_ID:-check}"
+    out="$work/acq"
+    if (( ! check )); then
+        mkdir -p runs
+        mkdir "$work"
+        realpath -- "$scanner" > "$work/scanner-path.txt"
+    fi
+fi
+args=("${options[@]}" --input "$acq" --output "$out" --strategy "$strategy"
       --nodes "$nodes" --ranks-per-node "$per" --memory-gib "$memory")
 if [[ -n $scanner ]]; then args+=(--scanner "$scanner"); fi
 for recipe in "${recipes[@]}"; do args+=(--settings "$recipe"); done
@@ -124,4 +169,8 @@ MPI_CC=cc CXX=g++ python3 build.py
 srun --mpi=cray_shasta -N"$nodes" -n"$((nodes*per))" -c1 --ntasks-per-node="$per" \
     --distribution=block:block --cpu-bind=cores --kill-on-bad-exit=1 \
     python3 -u reqon.py --mpi "${args[@]}"
-python3 examples/br200_results.py reqon "$commit" "$out" "$acq" "${recipes[@]}"
+if ((importing)); then
+    python3 examples/br200_results.py combined "$commit" "$out" "${recipes[@]}"
+else
+    python3 examples/br200_results.py reqon "$commit" "$out" "$acq" "${recipes[@]}"
+fi

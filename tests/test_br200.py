@@ -93,7 +93,7 @@ class BR200Test(unittest.TestCase):
             (folder/'reconstruction.nii').touch()
         steps = len(recipes) + int(inline)
         status = dict(stage='complete', count=steps, done=steps, engineCommit='commit',
-                      engineVersion='0.11', readoutSha256='abc', measuredSha='xyz' if recipes else None)
+                      engineVersion='0.12', readoutSha256='abc', measuredSha='xyz' if recipes else None)
         (workspace/'batch-status.json').write_text(json.dumps(status))
         return root
 

@@ -1,4 +1,4 @@
-# MIPHYS Engine v0.11
+# MIPHYS Engine v0.12
 
 Use `acquisition.py` for discrete PET simulation (HD) or Geant4 Monte Carlo (HM). Both feed the same three-dimensional OSEM/MLEM reconstruction in `reqon.py`. Run an acquisition and any inline reconstructions in one MPI job, or use ReQon later on the same measured counts. You can run the standalone Engine without a website account or a saved system matrix.
 
@@ -17,7 +17,7 @@ Use `acquisition.py` for discrete PET simulation (HD) or Geant4 Monte Carlo (HM)
 
 Use Python 3.12, Bash, a C++17 compiler with OpenMP and matching MPI development headers, compiler wrapper and launcher. Build for the target CPU. The supplied build uses `-march=native`. Use a Linux environment such as WSL2 for computation on Windows.
 
-From a [v0.11 checkout](docs/github.md#reproduce-a-published-version), run the following commands at the repository root. On Big Red 200 the supplied Slurm scripts build inside the allocation, so you can skip this local build.
+From a [v0.12 checkout](docs/github.md#reproduce-a-published-version), run the following commands at the repository root. On Big Red 200 the supplied Slurm scripts build inside the allocation, so you can skip this local build.
 
 ```bash
 python3 -m venv .venv
@@ -56,6 +56,8 @@ HD is the default. For HM, supply the same Engine scanner, source, optional scen
 - `--method geant4 --listmode FILE.zip` uses a MIPHYS measured-listmode archive. An optional `--prepared DIR` reads its existing WEBWORLD coincidences.
 
 Supply each inline recipe with `--recon`. After the first run, point ReQon at the sealed acquisition directory to skip transport and sorting. ReQon can also start from a raw archive with matching acquisition inputs. See the [HM guide](docs/geant4.md) for complete commands, source requirements, detector response and calibration.
+
+On Big Red 200 the [HM guide](docs/geant4.md#big-red-200) covers building a trusted Geant4 project inside the allocation, importing a measured ZIP and replaying the resulting readout. The optional `python3 examples/br200.py` launcher previews inputs by default. Add `--submit` before the argument separator to submit one job. Use `python3 examples/br200.py status NAME` or a Slurm job number to recover the receipt and inspect the latest results.
 
 ## Reconstruct existing measurements
 
@@ -152,7 +154,7 @@ ReQon uses the acquisition's matched scatter estimate and electronics survival d
 
 ## Run an exported experiment
 
-An HD experiment ZIP transports the scanner, resolved scene, scan-start activity volume, acquisition settings and ordered reconstruction recipes. It contains no executable code or projector. The bundle reader accepts compatible on-the-fly exports from v0.6, v0.7, v0.8, v0.8.1, v0.8.2, v0.9, v0.10, v0.10.1 and v0.11.
+An HD experiment ZIP transports the scanner, resolved scene, scan-start activity volume, acquisition settings and ordered reconstruction recipes. It contains no executable code or projector. The bundle reader accepts compatible on-the-fly exports from v0.6, v0.7, v0.8, v0.8.1, v0.8.2, v0.9, v0.10, v0.10.1, v0.11 and v0.12.
 
 In WEBWORLD, open the experiment in Experiments and select **Experiment library → Export for MIPHYS Engine**. Review the download before sharing it. The archive contains your response probabilities, activity and optional quantitative references. With additional effects it may include material labels, a detector spectrum or a measured scanner profile. Retain the original ZIP for reproduction. Use a new destination directory when unpacking. The commands below use the example filename `miphys-experiment.zip`.
 
@@ -169,7 +171,7 @@ The example checks a two-recipe experiment. Match the number and order of `--rec
 
 ### Big Red 200
 
-Run from a clean v0.11 checkout with the ZIP in the parent directory. The [Slurm example](examples/br200-hd.sbatch) loads the site modules and builds on the compute node. It reads the ZIP directly, so skip manual unpacking for this workflow. Replace ACCOUNT with the allocation.
+Run from a clean v0.12 checkout with the ZIP in the parent directory. The [Slurm example](examples/br200-hd.sbatch) loads the site modules and builds on the compute node. It reads the ZIP directly, so skip manual unpacking for this workflow. Replace ACCOUNT with the allocation.
 
 ```bash
 bash examples/br200-hd.sbatch --check ../miphys-experiment.zip
